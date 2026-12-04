@@ -1,0 +1,182 @@
+{% extends "base.html" %}
+{% block title %}绣片返工{% endblock %}
+{% block content %}
+<h1>绣片返工</h1>
+<p class="sub">按实物记录每段线：编号、原色、直接压住的线。标出用错色的线及要换的颜色，页面给出拆线与补线步骤。</p>
+
+{% if errors %}
+<section class="card error-card">
+  <h2>录入有问题</h2>
+  <ul>{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul>
+  <p>请在下方“重新录入线片”中修正；现有线片与进度不受影响。</p>
+</section>
+{% endif %}
+{% if analysis %}
+<section class="plots" aria-label="线片图示与层叠">
+  <div class="card plot-card">
+    <h2>层次图</h2>
+    <p class="hint">横轴按下层线数排布，越左层越低；左右位置只是层次示意。虚线框为已拆下的线，红框为错线，红字为“原色 → 换色”。</p>
+    <div class="layers">
+      {% for layer in analysis.layers() %}
+      <div class="layer">
+        <div class="layer-title">{{ loop.index0 }} 层下</div>
+        {% for seg in layer %}
+        <div class="node {{ 'wrong' if seg.wrong else 'good' }} {{ 'gone' if not seg.present }}"
+             title="{{ seg.code }} 原色 {{ seg.color }}{% if seg.wrong %}，换 {{ seg.new_color }}{% endif %}">
+          <span class="ncode">{{ seg.code }}</span>
+          <span class="ncolor">{{ seg.current_color }}</span>
+          {% if seg.wrong %}<span class="arrow-mark">{{ seg.color }} → {{ seg.new_color }}</span>{% endif %}
+        </div>
+        {% endfor %}
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+
+  <div class="card stats-card">
+    <h2>进度</h2>
+    {% set p = analysis.progress() %}
+    <dl class="stats">
+      <dt>线片</dt><dd>{{ p.segments }} 段</dd>
+      <dt>错线</dt><dd>{{ p.wrong_done }}/{{ p.wrong }} 已返工</dd>
+      <dt>挡路好线</dt><dd>{{ p.blocking_good }} 段需拆</dd>
+      <dt>现拆下</dt><dd>{{ p.removed }} 段</dd>
+      <dt>余下步骤</dt><dd>{{ p.steps_left }}（拆 {{ p.unstitch_left }} / 补 {{ p.restore_left }}）</dd>
+    </dl>
+    <p class="hint">已拆下的线在“补线”一栏按原色或换色补回；进度存在 SQLite，刷新或重开容器都能接着做。</p>
+  </div>
+</section>
+
+<section class="card" id="steps">
+  <h2>余下步骤</h2>
+  <p class="hint">排序自上而下：先拆上层，后拆下层；补线时先补下层，后补上层。浅灰按钮暂时做不了，下方写明原因。</p>
+  <div class="two-col">
+    <div class="col">
+      <h3>拆线 <span class="count">{{ analysis.unstitch_steps() | length }}</span></h3>
+      {% if analysis.unstitch_steps() %}
+      <ol class="steps">
+        {% for step in analysis.unstitch_steps() %}
+        <li class="step {{ 'doable' if step.available else 'blocked' }}">
+          <div class="step-main">
+            <span class="badge {{ step.reason }}">{{ step.detail }}</span>
+            <strong>{{ step.seg.code }}</strong>
+            <span class="step-color">{{ step.seg.color }}</span>
+          </div>
+          {% if step.available %}
+          <form method="post" action="{{ url_for('unstitch') }}">
+            <input type="hidden" name="code" value="{{ step.seg.code }}">
+            <button type="submit" class="btn danger">拆 {{ step.seg.code }}</button>
+          </form>
+          {% else %}
+          <button type="button" class="btn" disabled>上层在位</button>
+          <div class="why">先拆上方：{{ step.blockers | join('、') }}</div>
+          {% endif %}
+        </li>
+        {% endfor %}
+      </ol>
+      {% else %}
+      <p class="empty">没有需要拆的线。</p>
+      {% endif %}
+    </div>
+    <div class="col">
+      <h3>补线 <span class="count">{{ analysis.restore_steps() | length }}</span></h3>
+      {% if analysis.restore_steps() %}
+      <ol class="steps">
+        {% for step in analysis.restore_steps() %}
+        <li class="step {{ 'doable' if step.available else 'blocked' }}">
+          <div class="step-main">
+            <span class="badge {{ step.reason }}">{{ step.detail }}</span>
+            <strong>{{ step.seg.code }}</strong>
+            <span class="step-color">{{ step.color_label }}</span>
+          </div>
+          {% if step.available %}
+          <form method="post" action="{{ url_for('restore') }}">
+            <input type="hidden" name="code" value="{{ step.seg.code }}">
+            <button type="submit" class="btn go">补 {{ step.seg.code }}</button>
+          </form>
+          {% else %}
+          <button type="button" class="btn" disabled>暂不可补</button>
+          <div class="why">
+            {% if step.blockers %}上方 {{ step.blockers | join('、') }} 还在位；{% endif %}
+            {% if step.missing_lowers %}原下层 {{ step.missing_lowers | join('、') }} 尚未补回；{% endif %}
+            {% if step.pending_wrong_below %}下层错线 {{ step.pending_wrong_below | join('、') }} 未返工；{% endif %}
+          </div>
+          {% endif %}
+        </li>
+        {% endfor %}
+      </ol>
+      {% else %}
+      <p class="empty">所有线都在位。</p>
+      {% endif %}
+    </div>
+  </div>
+</section>
+
+<section class="card" id="accounting">
+  <h2>各段线状态</h2>
+  <table class="ledger">
+    <thead>
+      <tr><th>编号</th><th>原色</th><th>现状色</th><th>直接压住的线</th><th>被谁压住</th><th>状态</th></tr>
+    </thead>
+    <tbody>
+      {% for row in analysis.inventory() %}
+      <tr>
+        <td class="mono">{{ row.seg.code }}</td>
+        <td>{{ row.seg.color }}{% if row.seg.wrong %}<span class="to">→ {{ row.seg.new_color }}</span>{% endif %}</td>
+        <td>{{ row.seg.current_color }}</td>
+        <td class="mono">{{ row.covers | join('、') or '—' }}</td>
+        <td class="mono">{{ row.upper | join('、') or '—' }}</td>
+        <td><span class="tone {{ row.tone }}">{{ row.status }}</span></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="card" id="accidental">
+  <h2>补记误拆的好线</h2>
+  <p class="hint">师傅可以把自己当下拆掉、又不属于必要步骤的露面好线补记进来；补回时按原色，不改变它原有的层次关系。</p>
+  {% set exposed = analysis.exposed_good() %}
+  {% if exposed %}
+  <div class="chips">
+    {% for seg in exposed %}
+    <form method="post" action="{{ url_for('record_accidental') }}" class="chip-form">
+      <input type="hidden" name="code" value="{{ seg.code }}">
+      <span class="chip-label">{{ seg.code }} <em>{{ seg.color }}</em></span>
+      <button type="submit" class="btn warn">补记误拆</button>
+    </form>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="empty">眼下没有露面的完好线可补记。</p>
+  {% endif %}
+  <form method="post" action="{{ url_for('record_accidental') }}" class="inline-form">
+    <label>其他编号 <input name="code" placeholder="如 G" autocomplete="off"></label>
+    <button type="submit" class="btn warn">补记误拆</button>
+  </form>
+</section>
+{% endif %}
+
+<section class="card" id="import">
+  <h2>重新录入线片</h2>
+  <p class="hint">每行一段：<code>编号 | 原色 | 直接压住的线 | 换色（仅错线填）</code>，用 <code>|</code> 分隔；编号之间用空格或逗号。以 # 开头的行忽略。导入会替换现有线片并清零进度。</p>
+  <form method="post" action="{{ url_for('import_panel') }}">
+    <textarea name="panel" rows="14" spellcheck="false">{{ panel_text if panel_text is not none else demo }}</textarea>
+    <button type="submit" class="btn">替换为以上线片</button>
+  </form>
+</section>
+
+<section class="card" id="history">
+  <h2>操作记录</h2>
+  {% if history %}
+  <ul class="history">
+    {% set action_names = {'unstitch': '拆线', 'restore': '补线', 'import': '录入'} %}
+    {% for e in history %}
+    <li><time>{{ e.ts }}</time><span class="hact">{{ action_names.get(e.action, e.action) }}</span><strong>{{ e.code }}</strong>{{ e.detail }}</li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="empty">还没有操作。</p>
+  {% endif %}
+</section>
+{% endblock %}

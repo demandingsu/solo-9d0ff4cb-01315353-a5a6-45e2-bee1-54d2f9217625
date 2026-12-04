@@ -1,0 +1,22 @@
+services:
+  rework:
+    build: .
+    image: xiuplan-rework:local
+    container_name: xiuplan-rework
+    ports:
+      - "${REWORK_PORT:-5000}:5000"
+    environment:
+      REWORK_DB: /data/rework.db
+      SECRET_KEY: "${SECRET_KEY:-change-me-in-production}"
+    volumes:
+      - rework-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  rework-data:
