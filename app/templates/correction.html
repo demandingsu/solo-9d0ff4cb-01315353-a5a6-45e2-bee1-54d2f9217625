@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+{% block title %}更正操作记录 · 绣片返工{% endblock %}
+{% block content %}
+<p class="crumb"><a href="{{ url_for('index') }}#history">← 返回当前绣片操作记录</a></p>
+
+<section class="card correction-head">
+  <h1>更正一笔实际没做的记录</h1>
+  <p class="sub">师傅误按了拆补按钮、实物未动时，可在操作记录里选这笔拆线 / 补线 / 误拆补记。下面先列出<b>要作废的这笔</b>，以及按原顺序核对后<b>失去前提的后续记录</b>；仍成立的登记照留。原记录不会删除，只标出作废留查。</p>
+  <div class="target-record">
+    <span class="hact hact-{{ plan.target.action }}">{{ action_labels.get(plan.target.action, plan.target.action) }}</span>
+    <strong class="target-code">#{{ plan.target_id }} {{ plan.target.code }}</strong>
+    <time>{{ plan.target.ts }}</time>
+    <span class="target-detail">{{ plan.target.detail }}</span>
+  </div>
+</section>
+
+<section class="card" id="review-list">
+  <h2>后续记录核对名单 <span class="count">按操作原顺序 · 共 {{ plan.items | length }} 笔（含选定笔）</span></h2>
+  <p class="hint">本页是只读核对：不锁定数据库，核对期间别的页面仍可登记返工。点“确认”时会按最新记录再核对一次——若名单有变，会显示新名单且账面照旧；名单相同才落账，期间新添且仍成立的登记也会保留。</p>
+  <ol class="review-list">
+    {% for it in plan.items %}
+    <li class="review-item verdict-{{ it.verdict }}">
+      <div class="review-main">
+        <span class="review-id">#{{ it.event_id }}</span>
+        <span class="hact hact-{{ it.action }}">{{ action_labels.get(it.action, it.action) }}</span>
+        <strong>{{ it.code }}</strong>
+        <time>{{ it.ts }}</time>
+        <span class="review-detail">{{ it.detail }}</span>
+      </div>
+      <div class="review-verdict">
+        {% if it.verdict == 'target' %}
+        <span class="tag tag-danger">选定作废（本笔实际未做）</span>
+        {% elif it.verdict == 'invalid' %}
+        <span class="tag tag-danger">失去前提 · 本次一并作废</span>
+        <div class="reason">{{ it.reason }}</div>
+        {% elif it.verdict == 'valid' %}
+        <span class="tag tag-ok">仍成立 · 登记照留</span>
+        {% elif it.verdict == 'voided' %}
+        <span class="tag tag-muted">此前已作废 · 不计入进度</span>
+        {% else %}
+        <span class="tag tag-muted">更正 / 录入记录 · 不改线段账面</span>
+        {% endif %}
+      </div>
+    </li>
+    {% endfor %}
+  </ol>
+  <div class="review-summary">
+    本次将作废 <strong class="num-danger">{{ plan.void_ids | length }}</strong> 笔
+    （选定 1 笔 ＋ 连带 {{ plan.cascade_count }} 笔）；
+    仍成立保留 <strong class="num-ok">{{ plan.counts.valid }}</strong> 笔；
+    此前已作废跳过 <strong>{{ plan.counts.voided }}</strong> 笔。
+    <span class="hint-inline">作废名单：{{ plan.void_ids | join('、') }}</span>
+  </div>
+</section>
+
+<section class="card" id="preview-ledger">
+  <h2>更正后账面预览</h2>
+  {% set p = plan.result.progress() %}
+  <dl class="stats">
+    <dt>线片</dt><dd>{{ p.segments }} 段</dd>
+    <dt>错线</dt><dd>{{ p.wrong_done }}/{{ p.wrong }} 已返工</dd>
+    <dt>现拆下</dt><dd>{{ p.removed }} 段</dd>
+    <dt>余下步骤</dt><dd>{{ p.steps_left }}（拆 {{ p.unstitch_left }} / 补 {{ p.restore_left }}）</dd>
+  </dl>
+
+  {% if plan.diffs %}
+  <h3>将同步变化的线段</h3>
+  <table class="ledger diff-table">
+    <thead>
+      <tr><th>编号</th><th>是否在位</th><th>拆线次数</th><th>当前颜色</th><th>拆下原因</th></tr>
+    </thead>
+    <tbody>
+      {% for d in plan.diffs %}
+      <tr>
+        <td class="mono">{{ d.code }} <em class="muted">{{ d.color }}</em></td>
+        <td>{{ '在位' if d.before.present else '已拆下' }} → <strong>{{ '在位' if d.after.present else '已拆下' }}</strong></td>
+        <td>{{ d.before.count }} → <strong>{{ d.after.count }}</strong></td>
+        <td>{{ d.before.color }} → <strong>{{ d.after.color }}</strong></td>
+        <td>{{ d.before.reason or '—' }} → <strong>{{ d.after.reason or '—' }}</strong></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="empty">更正不改变线段账面（该记录未影响任何线段状态，仅作记录作废留查）。</p>
+  {% endif %}
+  <p class="hint">确认在单个 <code>BEGIN IMMEDIATE</code> 事务内重读最新记录并写入；任何一步失败都会回滚，现有账面原样保留。</p>
+  <form method="post" action="{{ url_for('correction_confirm', event_id=plan.target_id) }}" class="confirm-form">
+    <input type="hidden" name="fingerprint" value="{{ plan.fingerprint }}">
+    <button type="submit" class="btn danger btn-lg">确认名单，更正账面</button>
+    <a class="btn btn-lg" href="{{ url_for('index') }}#history">取消并返回</a>
+  </form>
+</section>
+{% endblock %}

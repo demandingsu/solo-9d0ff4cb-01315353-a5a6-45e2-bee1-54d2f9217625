@@ -12,7 +12,16 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import List, Sequence, Tuple
 
-from .rework import Analysis, RawSegment, RecordError, build_analysis, parse_import
+from .rework import (
+    Analysis,
+    RawSegment,
+    RecordError,
+    TransitionError,
+    build_analysis,
+    parse_import,
+    restore_segment,
+    unstitch_segment,
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS segments (
@@ -33,13 +42,36 @@ CREATE TABLE IF NOT EXISTS covers (
     PRIMARY KEY (seg_id, lower_id)
 );
 CREATE TABLE IF NOT EXISTS events (
-    id      INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts      TEXT NOT NULL,
-    action  TEXT NOT NULL,
-    code    TEXT NOT NULL,
-    detail  TEXT NOT NULL
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts            TEXT NOT NULL,
+    action        TEXT NOT NULL,
+    code          TEXT NOT NULL,
+    detail        TEXT NOT NULL,
+    mode          TEXT,
+    voided        INTEGER NOT NULL DEFAULT 0,
+    voided_at     TEXT,
+    correction_id INTEGER REFERENCES corrections(id)
 );
+CREATE TABLE IF NOT EXISTS corrections (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at        TEXT NOT NULL,
+    target_event_id   INTEGER NOT NULL REFERENCES events(id),
+    fingerprint       TEXT NOT NULL,
+    voided_event_ids  TEXT NOT NULL,
+    summary           TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_events_action ON events(action);
+CREATE INDEX IF NOT EXISTS idx_corrections_target ON corrections(target_event_id);
 """
+
+# Columns added after the first release; init_db upgrades an existing database
+# in place so the records already in the volume stay correctable.
+EVENT_COLUMN_MIGRATIONS = {
+    "mode": "TEXT",
+    "voided": "INTEGER NOT NULL DEFAULT 0",
+    "voided_at": "TEXT",
+    "correction_id": "INTEGER",
+}
 
 DEMO_PANEL = """\
 # 编号 | 原色 | 直接压住的线 | 换色（仅错线填）
@@ -74,10 +106,29 @@ def connect(path: str) -> sqlite3.Connection:
     return conn
 
 
+def _migrate_events(conn: sqlite3.Connection) -> None:
+    """Add correction-era columns to databases created by the first release."""
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(events)").fetchall()}
+    for column, decl in EVENT_COLUMN_MIGRATIONS.items():
+        if column not in existing:
+            conn.execute(f"ALTER TABLE events ADD COLUMN {column} {decl}")
+    # Backfill the operation mode so old records replay exactly as they happened:
+    # 误拆 registrations are unstitch rows whose detail starts with “误拆：”.
+    conn.execute(
+        "UPDATE events SET mode = CASE"
+        " WHEN action = 'restore' THEN 'restore'"
+        " WHEN action = 'unstitch' AND detail LIKE '误拆：%' THEN 'accidental'"
+        " WHEN action = 'unstitch' THEN 'planned'"
+        " ELSE 'meta' END"
+        " WHERE mode IS NULL"
+    )
+
+
 def init_db(path: str, seed: bool = True) -> None:
     conn = connect(path)
     try:
         conn.executescript(SCHEMA)
+        _migrate_events(conn)
         if seed and conn.execute("SELECT COUNT(*) FROM segments").fetchone()[0] == 0:
             records, errors = parse_import(DEMO_PANEL)
             if errors:
@@ -151,8 +202,8 @@ def replace_panel(conn: sqlite3.Connection, text: str) -> Tuple[int, List[str], 
     with transaction(conn):
         _write_records(conn, records)
         conn.execute(
-            "INSERT INTO events (ts, action, code, detail) VALUES (?, ?, ?, ?)",
-            (now_iso(), "import", "-", f"导入 {len(records)} 段线"),
+            "INSERT INTO events (ts, action, code, detail, mode) VALUES (?, ?, ?, ?, ?)",
+            (now_iso(), "import", "-", f"导入 {len(records)} 段线", "import"),
         )
     return len(records), [], warnings
 
@@ -188,10 +239,16 @@ def analysis_for(conn: sqlite3.Connection) -> Tuple[Analysis, List[str]]:
     return build_analysis(load_records(conn))
 
 
-def _event(conn: sqlite3.Connection, action: str, code: str, detail: str) -> None:
+def _event(
+    conn: sqlite3.Connection,
+    action: str,
+    code: str,
+    detail: str,
+    mode: str | None = None,
+) -> None:
     conn.execute(
-        "INSERT INTO events (ts, action, code, detail) VALUES (?, ?, ?, ?)",
-        (now_iso(), action, code, detail),
+        "INSERT INTO events (ts, action, code, detail, mode) VALUES (?, ?, ?, ?, ?)",
+        (now_iso(), action, code, detail, mode),
     )
 
 
@@ -202,35 +259,25 @@ def unstitch(conn: sqlite3.Connection, code: str, accidental: bool = False) -> s
         analysis, errors = analysis_for(conn)
         if errors:
             raise ActionError("线片数据异常：" + "；".join(errors))
-        seg = analysis.by_code.get(code)
-        if seg is None:
-            raise ActionError(f"没有编号为 {code} 的线")
-        if not seg.present:
-            raise ActionError(f"{code} 已经拆下，等待补回")
-        if seg.unstitch_count > 0:
-            raise ActionError(f"{code} 已经拆过一次，每段线最多拆一次")
-        if analysis.present_uppers(seg.id):
-            names = "、".join(s.code for s in analysis.present_uppers(seg.id))
-            raise ActionError(f"{code} 上面还压着 {names}，先拆上层")
-        if accidental:
-            if seg.wrong:
-                raise ActionError(f"{code} 是错线，请按返工步骤拆，不能记为误拆好线")
-            if analysis.blocks_pending_wrong(seg):
-                raise ActionError(f"{code} 正挡着待返工错线，属于必要拆线，按步骤拆即可")
-        else:
-            if seg.wrong:
-                if not analysis.is_wrong_pending(seg):
-                    raise ActionError(f"{code} 的错线已经返工，无需再拆")
-            elif not analysis.blocks_pending_wrong(seg):
-                raise ActionError(f"{code} 是好线且没有挡住返工，不应拆；若已误拆请用“补记误拆”")
+        try:
+            msg = unstitch_segment(analysis, code, accidental=accidental)
+        except TransitionError as exc:
+            raise ActionError(str(exc)) from exc
+        seg = analysis.by_code[code]
         conn.execute(
             "UPDATE segments SET present = 0, unstitch_count = unstitch_count + 1,"
             " removed_reason = ? WHERE id = ?",
             ("accidental" if accidental else ("wrong" if seg.wrong else "blocking"), seg.id),
         )
         reason = "误拆" if accidental else "拆线"
-        _event(conn, "unstitch", code, f"{reason}：{seg.color}")
-        return f"已拆 {code}（{seg.color}）"
+        _event(
+            conn,
+            "unstitch",
+            code,
+            f"{reason}：{seg.color}",
+            mode="accidental" if accidental else "planned",
+        )
+        return msg
 
 
 def restore(conn: sqlite3.Connection, code: str) -> str:
@@ -239,42 +286,51 @@ def restore(conn: sqlite3.Connection, code: str) -> str:
         analysis, errors = analysis_for(conn)
         if errors:
             raise ActionError("线片数据异常：" + "；".join(errors))
-        seg = analysis.by_code.get(code)
-        if seg is None:
-            raise ActionError(f"没有编号为 {code} 的线")
-        if seg.present:
-            raise ActionError(f"{code} 还在位，无需补回")
-        if seg.unstitch_count == 0:
-            raise ActionError(f"{code} 没有拆线记录，不能凭空补线")
-        uppers = analysis.present_uppers(seg.id)
-        if uppers:
-            names = "、".join(s.code for s in uppers)
-            raise ActionError(f"{code} 上面还压着 {names}，上层在位不能补下层")
-        missing = analysis.restore_missing_lowers(seg)
-        if missing:
-            names = "、".join(s.code for s in missing)
-            raise ActionError(f"补 {code} 前需先确认原来的下层线已在位：{names} 尚未补回")
-        pending = analysis.pending_wrong_below(seg.id)
-        if pending:
-            names = "、".join(s.code for s in pending)
-            raise ActionError(f"{code} 下面压着的 {names} 还是错色，需先返工下层")
-        target = seg.target_color
+        try:
+            msg = restore_segment(analysis, code)
+        except TransitionError as exc:
+            raise ActionError(str(exc)) from exc
+        seg = analysis.by_code[code]
         conn.execute(
             "UPDATE segments SET present = 1, current_color = ?, reworked = ?,"
             " removed_reason = NULL WHERE id = ?",
-            (target, int(bool(seg.wrong)), seg.id),
+            (seg.target_color, int(bool(seg.wrong)), seg.id),
         )
         if seg.wrong:
-            detail = f"补回错线 {code}：{seg.color} → {target}"
+            detail = f"补回错线 {code}：{seg.color} → {seg.target_color}"
         elif seg.removed_reason == "accidental":
-            detail = f"误拆好线补回：{target}"
+            detail = f"误拆好线补回：{seg.target_color}"
         else:
-            detail = f"好线补回：{target}"
-        _event(conn, "restore", code, detail)
-        return f"已补回 {code}（{target}）"
+            detail = f"好线补回：{seg.target_color}"
+        _event(conn, "restore", code, detail, mode="restore")
+        return msg
 
 
-def events(conn: sqlite3.Connection, limit: int = 30) -> List[sqlite3.Row]:
+def events(conn: sqlite3.Connection, limit: int | None = 30) -> List[sqlite3.Row]:
+    if limit is None:
+        return conn.execute("SELECT * FROM events ORDER BY id DESC").fetchall()
     return conn.execute(
         "SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)
     ).fetchall()
+
+
+def history_view(conn: sqlite3.Connection) -> List[dict]:
+    """All events newest-first, annotated for the correction picker.
+
+    A panel replacement (``import`` event) starts a new panel generation; only
+    records after the latest import belong to the piece currently on the page.
+    """
+    rows = events(conn, limit=None)
+    last_import = conn.execute(
+        "SELECT COALESCE(MAX(id), 0) FROM events WHERE action = 'import'"
+    ).fetchone()[0]
+    items: List[dict] = []
+    for row in rows:
+        item = dict(row)
+        item["correctable"] = (
+            not row["voided"]
+            and row["action"] in ("unstitch", "restore")
+            and row["id"] > last_import
+        )
+        items.append(item)
+    return items

@@ -32,6 +32,15 @@ class RecordError(Exception):
     """Raised when segment records do not describe a valid panel."""
 
 
+class TransitionError(Exception):
+    """Raised when a state transition violates the rework rules.
+
+    The persistence layer maps this to its user-facing action error; the
+    correction replay uses it to judge whether a historical record still
+    holds after an earlier record has been voided.
+    """
+
+
 @dataclass
 class Segment:
     id: int
@@ -484,3 +493,71 @@ class Analysis:
                 depths.append([])
             depths[depth].append(seg)
         return depths
+
+
+# ---------------------------------------------------------------------------
+# State transitions (shared by the live routes and the correction replay).
+#
+# Each function validates against the given analysis and mutates the involved
+# Segment objects in place, exactly as the SQLite-backed action used to do.
+# Keeping one rule implementation means a replayed historical stream reaches
+# the same ledger the live actions would have produced.
+# ---------------------------------------------------------------------------
+
+def unstitch_segment(analysis: "Analysis", code: str, accidental: bool = False) -> str:
+    """Validate and apply one unstitch (planned or registered accidental)."""
+    seg = analysis.by_code.get(code)
+    if seg is None:
+        raise TransitionError(f"没有编号为 {code} 的线")
+    if not seg.present:
+        raise TransitionError(f"{code} 已经拆下，等待补回")
+    if seg.unstitch_count > 0:
+        raise TransitionError(f"{code} 已经拆过一次，每段线最多拆一次")
+    uppers = analysis.present_uppers(seg.id)
+    if uppers:
+        names = "、".join(s.code for s in uppers)
+        raise TransitionError(f"{code} 上面还压着 {names}，先拆上层")
+    if accidental:
+        if seg.wrong:
+            raise TransitionError(f"{code} 是错线，请按返工步骤拆，不能记为误拆好线")
+        if analysis.blocks_pending_wrong(seg):
+            raise TransitionError(f"{code} 正挡着待返工错线，属于必要拆线，按步骤拆即可")
+    else:
+        if seg.wrong:
+            if not analysis.is_wrong_pending(seg):
+                raise TransitionError(f"{code} 的错线已经返工，无需再拆")
+        elif not analysis.blocks_pending_wrong(seg):
+            raise TransitionError(f"{code} 是好线且没有挡住返工，不应拆；若已误拆请用“补记误拆”")
+    seg.present = False
+    seg.unstitch_count += 1
+    seg.removed_reason = "accidental" if accidental else ("wrong" if seg.wrong else "blocking")
+    return f"已拆 {code}（{seg.color}）"
+
+
+def restore_segment(analysis: "Analysis", code: str) -> str:
+    """Validate and apply one restore (in target / original colour)."""
+    seg = analysis.by_code.get(code)
+    if seg is None:
+        raise TransitionError(f"没有编号为 {code} 的线")
+    if seg.present:
+        raise TransitionError(f"{code} 还在位，无需补回")
+    if seg.unstitch_count == 0:
+        raise TransitionError(f"{code} 没有拆线记录，不能凭空补线")
+    uppers = analysis.present_uppers(seg.id)
+    if uppers:
+        names = "、".join(s.code for s in uppers)
+        raise TransitionError(f"{code} 上面还压着 {names}，上层在位不能补下层")
+    missing = analysis.restore_missing_lowers(seg)
+    if missing:
+        names = "、".join(s.code for s in missing)
+        raise TransitionError(f"补 {code} 前需先确认原来的下层线已在位：{names} 尚未补回")
+    pending = analysis.pending_wrong_below(seg.id)
+    if pending:
+        names = "、".join(s.code for s in pending)
+        raise TransitionError(f"{code} 下面压着的 {names} 还是错色，需先返工下层")
+    target = seg.target_color
+    seg.present = True
+    seg.current_color = target
+    seg.reworked = int(bool(seg.wrong))
+    seg.removed_reason = None
+    return f"已补回 {code}（{target}）"

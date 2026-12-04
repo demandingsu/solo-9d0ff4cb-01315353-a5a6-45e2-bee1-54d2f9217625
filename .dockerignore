@@ -1,0 +1,15 @@
+.git/
+.gitignore
+.dockerignore
+.venv/
+venv/
+**/__pycache__/
+**/*.py[cod]
+**/*.db
+**/*.db-wal
+**/*.db-shm
+data/
+tests/
+**/*.log
+.tmp/
+tmp/

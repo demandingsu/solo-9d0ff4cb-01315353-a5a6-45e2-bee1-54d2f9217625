@@ -168,11 +168,23 @@
 
 <section class="card" id="history">
   <h2>操作记录</h2>
+  <p class="hint">每笔成功操作都留痕。若师傅误按了拆补按钮、实物没动，可在一笔<b>拆线 / 补线 / 误拆补记</b>右侧点“更正此笔”：系统先列出要作废的记录和失去前提的后续记录供核对，确认后原记录标作废留查，账面同步重建。已作废的记录不能重复更正；重新录入换片后，旧片记录不再可更正。</p>
   {% if history %}
+  {% set action_names = {'unstitch': '拆线', 'restore': '补线', 'record-accidental': '误拆补记', 'import': '录入', 'correct': '更正'} %}
   <ul class="history">
-    {% set action_names = {'unstitch': '拆线', 'restore': '补线', 'import': '录入'} %}
     {% for e in history %}
-    <li><time>{{ e.ts }}</time><span class="hact">{{ action_names.get(e.action, e.action) }}</span><strong>{{ e.code }}</strong>{{ e.detail }}</li>
+    <li class="history-row {{ 'is-void' if e.voided }}">
+      <time>{{ e.ts }}</time>
+      <span class="hact hact-{{ e.action }}">{{ action_names.get(e.action, e.action) }}</span>
+      <strong>{{ e.code }}</strong>
+      <span class="h-detail">{{ e.detail }}</span>
+      {% if e.voided %}
+      <span class="void-tag">已作废{% if e.correction_id %}·更正单 #{{ e.correction_id }}{% endif %}</span>
+      {% endif %}
+      {% if e.correctable %}
+      <a class="btn tiny link-btn" href="{{ url_for('correction_review', event_id=e.id) }}">更正此笔</a>
+      {% endif %}
+    </li>
     {% endfor %}
   </ul>
   {% else %}
